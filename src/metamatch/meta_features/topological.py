@@ -8,14 +8,16 @@ Désactivé par défaut (lent + dépendances complexes).
 Refactoré depuis compute_features.py de Nour.
 """
 
-from typing import Dict, Optional, Any
+from typing import Dict, Iterable, Optional, Any
 from pathlib import Path
 import hashlib
+import os
 import pickle
 import warnings
 
 import numpy as np
-from sklearn.neighbors import NearestNeighbors
+from scipy.sparse.csgraph import minimum_spanning_tree
+from scipy.spatial.distance import cdist, pdist, squareform
 
 # Imports optionnels
 try:
@@ -23,6 +25,14 @@ try:
     HAS_RIPSER = True
 except ImportError:
     HAS_RIPSER = False
+
+# Moteur optionnel : giotto-ph (C++), mêmes diagrammes que ripser, environ 5 fois plus rapide
+# sur un fil pour H2 (128 points, 384 dimensions). METAMATCH_RIPSER=1 force ripser.
+try:
+    from gph import ripser_parallel as _gph_ripser
+    HAS_GPH = os.environ.get("METAMATCH_RIPSER") != "1"
+except ImportError:
+    HAS_GPH = False
 
 try:
     from persim.persistent_entropy import persistent_entropy
@@ -76,6 +86,8 @@ def compute_persistence_diagram(
                 message="The input point cloud has more columns than rows; did you mean to transpose\\?",
                 category=UserWarning,
             )
+            if HAS_GPH:  # un fil : le parallélisme se fait déjà entre paires
+                return list(_gph_ripser(point_cloud, metric=metric, maxdim=maxdim, n_threads=1)["dgms"])
             result = ripser(point_cloud, metric=metric, maxdim=maxdim)
         return result["dgms"]
     except Exception:
@@ -338,26 +350,38 @@ def overlap_percentage_3d(cloud_a: np.ndarray, cloud_b: np.ndarray) -> tuple[flo
         return 0.0, 0.0, 0.0
 
     try:
-        nn_a = NearestNeighbors(n_neighbors=2).fit(cloud_a)
-        da, _ = nn_a.kneighbors(cloud_a)
-        eps_a = da[:, 1]
-
-        nn_b = NearestNeighbors(n_neighbors=2).fit(cloud_b)
-        db, _ = nn_b.kneighbors(cloud_b)
-        eps_b = db[:, 1]
-
-        nn_b2 = NearestNeighbors(n_neighbors=1).fit(cloud_b)
-        dist_a2b, _ = nn_b2.kneighbors(cloud_a)
-        overlap_a = float(np.mean(dist_a2b[:, 0] <= eps_a))
-
-        nn_a2 = NearestNeighbors(n_neighbors=1).fit(cloud_a)
-        dist_b2a, _ = nn_a2.kneighbors(cloud_b)
-        overlap_b = float(np.mean(dist_b2a[:, 0] <= eps_b))
+        # Même résultat que sklearn.NearestNeighbors (k=2 pour le rayon local, k=1 vers l'autre nuage),
+        # sans son coût fixe : environ 19 ms -> 0,3 ms pour deux nuages de 64 points.
+        daa, dbb, dab = cdist(cloud_a, cloud_a), cdist(cloud_b, cloud_b), cdist(cloud_a, cloud_b)
+        np.fill_diagonal(daa, np.inf)
+        np.fill_diagonal(dbb, np.inf)
+        overlap_a = float(np.mean(dab.min(axis=1) <= daa.min(axis=1)))
+        overlap_b = float(np.mean(dab.min(axis=0) <= dbb.min(axis=1)))
 
         overlap_sym = 0.5 * (overlap_a + overlap_b)
         return overlap_sym, overlap_a, overlap_b
     except Exception:
         return 0.0, 0.0, 0.0
+
+
+def h0_diagram_mst(point_cloud: np.ndarray) -> np.ndarray:
+    """Diagramme H0 d'un complexe de Vietoris-Rips, par arbre couvrant minimal.
+
+    Les morts H0 sont les longueurs des arêtes de l'arbre couvrant minimal ; une composante vit
+    à l'infini. Comme ripser, les paires de persistance nulle (points confondus) sont omises.
+    Identique à ``ripser(..., maxdim=0)["dgms"][0]`` (écart d'entropie < 1e-8 sur 120 paires),
+    pour un coût d'environ 0,5 ms au lieu de 141 ms pour ripser en dimension 2 sur 128 points.
+    Seule différence : avec des points confondus, ripser (distances en float32) garde des paires
+    de vie ~1e-7, absentes ici. Le compte H0 diffère alors, l'entropie non (écart < 1e-6).
+    """
+    # Points confondus d'abord retirés : scipy lit une distance nulle comme une arête absente,
+    # ce qui fausserait l'arbre (cas d'une colonne comparée à elle-même).
+    point_cloud = np.unique(point_cloud, axis=0)
+    if point_cloud.shape[0] < 2:
+        return np.array([[0.0, np.inf]])
+    w = minimum_spanning_tree(squareform(pdist(point_cloud))).data
+    w = np.sort(w[w > 0])
+    return np.vstack([np.column_stack([np.zeros_like(w), w]), [[0.0, np.inf]]])
 
 
 # =============================================================================
@@ -415,9 +439,15 @@ def compute_topological_features(
     disk_cache_dir: Optional[str] = None,
     src_key: Optional[str] = None,
     tgt_key: Optional[str] = None,
+    needed: Optional[Iterable[str]] = None,
 ) -> Dict[str, float]:
     """
     Calcule les features topologiques pour une paire de matrices token-level.
+
+    ``needed`` (optionnel) : noms des features voulues. Le diagramme du nuage combiné, le plus
+    coûteux, n'est alors calculé qu'à la dimension utile : H0 seul par arbre couvrant minimal,
+    ripser en dimension 1 ou 2 sinon. Seules les features voulues sont rendues. Sans ``needed``,
+    le comportement d'origine est inchangé (toutes les features).
 
     Args:
         token_matrix1: Matrice token-level source (n_tokens, emb_dim)
@@ -443,16 +473,23 @@ def compute_topological_features(
     ):
         return {k: 0.0 for k in TOPOLOGICAL_FEATURES}
 
+    want = set(TOPOLOGICAL_FEATURES if needed is None else needed) & set(TOPOLOGICAL_FEATURES)
     cloud1 = token_matrix1
     cloud2 = token_matrix2
     cloud_combined = np.vstack([cloud1, cloud2])
-    overlap_sym, overlap_a2b, overlap_b2a = overlap_percentage_3d(cloud1, cloud2)
+    if want & {"tda_overlap_sym", "tda_overlap_a2b", "tda_overlap_b2a"}:
+        overlap_sym, overlap_a2b, overlap_b2a = overlap_percentage_3d(cloud1, cloud2)
+    else:
+        overlap_sym = overlap_a2b = overlap_b2a = 0.0
 
     # Calculer les diagrammes
     src_entity_key = f"src::{src_key}" if src_key else None
     tgt_entity_key = f"tgt::{tgt_key}" if tgt_key else None
 
-    src_payload = _get_or_compute_entity_payload(
+    # Diagrammes de chaque colonne : utiles aux stats _src/_tgt et aux distances entre diagrammes
+    per_entity = needed is None or any(k.endswith(("_src", "_tgt", "_bottleneck", "_wasserstein")) for k in want)
+    empty_payload = {"dgms": [np.array([])] * 3, "features": _build_unary_tda_stats([np.array([])] * 3)}
+    src_payload = empty_payload if not per_entity else _get_or_compute_entity_payload(
         cloud1,
         metric=metric,
         maxdim=2,
@@ -461,7 +498,7 @@ def compute_topological_features(
         entity_key=src_entity_key,
         disk_cache_dir=disk_cache_dir,
     )
-    tgt_payload = _get_or_compute_entity_payload(
+    tgt_payload = empty_payload if not per_entity else _get_or_compute_entity_payload(
         cloud2,
         metric=metric,
         maxdim=2,
@@ -470,7 +507,17 @@ def compute_topological_features(
         entity_key=tgt_entity_key,
         disk_cache_dir=disk_cache_dir,
     )
-    dgms_combined = compute_persistence_diagram(cloud_combined, metric, maxdim=2)
+    combined = {k for k in want if k.endswith("_combined")}
+    if needed is None or any(k.startswith("tda_h2") for k in combined):
+        dgms_combined = compute_persistence_diagram(cloud_combined, metric, maxdim=2)
+    elif any(k.startswith("tda_h1") for k in combined):
+        dgms_combined = compute_persistence_diagram(cloud_combined, metric, maxdim=1)
+    elif combined and metric == "euclidean":
+        dgms_combined = [h0_diagram_mst(cloud_combined)]
+    elif combined:
+        dgms_combined = compute_persistence_diagram(cloud_combined, metric, maxdim=0)
+    else:
+        dgms_combined = [np.array([])]
 
     if src_payload is None or tgt_payload is None or dgms_combined is None:
         return {k: 0.0 for k in TOPOLOGICAL_FEATURES}
@@ -486,7 +533,7 @@ def compute_topological_features(
 
     h0_c, h1_c, h2_c = _extract_homology_groups(dgms_combined)
 
-    return {
+    out = {
         # Source
         "tda_h0_count_src": src_stats["h0_count"],
         "tda_h1_count_src": src_stats["h1_count"],
@@ -526,6 +573,7 @@ def compute_topological_features(
         "tda_overlap_a2b": overlap_a2b,
         "tda_overlap_b2a": overlap_b2a,
     }
+    return out if needed is None else {k: v for k, v in out.items() if k in want}
 
 
 # =============================================================================

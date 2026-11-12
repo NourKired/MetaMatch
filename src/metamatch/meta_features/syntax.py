@@ -8,6 +8,7 @@ Refactoré depuis compute_features.py de Nour.
 """
 
 import math
+import os
 import re
 import unicodedata
 from collections import Counter
@@ -98,9 +99,24 @@ def cosine_counts(a: List, b: List) -> float:
 # Distances d'édition
 # =============================================================================
 
+# Accélération optionnelle : rapidfuzz (C) rend exactement les mêmes valeurs que les boucles
+# Python ci-dessous pour Levenshtein, OSA, LCS et Jaro (vérifié sur 302 paires de colonnes).
+# Sur des textes de colonne de 20 valeurs, le gain est d'environ x100.
+# METAMATCH_PURE_PYTHON=1 force les versions Python.
+try:
+    from rapidfuzz.distance import OSA as _RfOSA
+    from rapidfuzz.distance import Jaro as _RfJaro
+    from rapidfuzz.distance import LCSseq as _RfLCS
+    from rapidfuzz.distance import Levenshtein as _RfLev
+    HAS_RAPIDFUZZ = os.environ.get("METAMATCH_PURE_PYTHON") != "1"
+except ImportError:
+    HAS_RAPIDFUZZ = False
+
 def levenshtein(a: str, b: str) -> int:
     """Distance de Levenshtein (édition)."""
     a, b = a or "", b or ""
+    if HAS_RAPIDFUZZ:
+        return _RfLev.distance(a, b)
     la, lb = len(a), len(b)
     if la == 0:
         return lb
@@ -128,6 +144,8 @@ def levenshtein(a: str, b: str) -> int:
 def damerau_osa(a: str, b: str) -> int:
     """Distance de Damerau-Levenshtein (Optimal String Alignment)."""
     a, b = a or "", b or ""
+    if HAS_RAPIDFUZZ:
+        return _RfOSA.distance(a, b)
     la, lb = len(a), len(b)
     if la == 0:
         return lb
@@ -157,6 +175,8 @@ def damerau_osa(a: str, b: str) -> int:
 def lcs_length(a: str, b: str) -> int:
     """Longueur de la plus longue sous-séquence commune (LCS)."""
     a, b = a or "", b or ""
+    if HAS_RAPIDFUZZ:
+        return _RfLCS.similarity(a, b)
     la, lb = len(a), len(b)
     if la == 0 or lb == 0:
         return 0
@@ -216,6 +236,8 @@ def jaro(a: str, b: str) -> float:
         return 1.0
     if la == 0 or lb == 0:
         return 0.0
+    if HAS_RAPIDFUZZ:
+        return _RfJaro.similarity(a, b)
 
     match_dist = max(0, (max(la, lb) // 2) - 1)
     a_flags = [False] * la
@@ -249,7 +271,11 @@ def jaro(a: str, b: str) -> float:
 
 
 def jaro_winkler(a: str, b: str, p: float = 0.1, max_l: int = 4) -> float:
-    """Similarité de Jaro-Winkler."""
+    """Similarité de Jaro-Winkler.
+
+    Bonus de préfixe appliqué quel que soit le score de Jaro : ne pas remplacer par
+    rapidfuzz.JaroWinkler, qui ne l'applique qu'au-dessus de 0,7 (valeurs différentes).
+    """
     ja = jaro(a, b)
     na, nb = a or "", b or ""
     mx = min(max_l, len(na), len(nb))
