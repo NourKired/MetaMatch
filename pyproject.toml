@@ -22,6 +22,12 @@ scipy = ">=1.10"
 seaborn = ">=0.13"
 sentence-transformers = ">=2.6"
 tqdm = ">=4.66"
+rapidfuzz = { version = ">=3.0", optional = true }
+giotto-ph = { version = ">=0.2.4", optional = true }
+
+[tool.poetry.extras]
+# Accélération des méta-features, mêmes valeurs (tests/test_fast_paths.py)
+fast = ["rapidfuzz", "giotto-ph"]
 
 [tool.poetry.group.dev.dependencies]
 ipykernel = ">=6.29"
